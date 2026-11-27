@@ -89,7 +89,7 @@ export const DEFAULT_PARAMS: SharpeParams = {
   seasonedTakeProfitBps: 2000, // +20%
   seasonedStopBps: 2500, // -25%
   seasonedMaxHoldSlots: 300,
-  sparkMinBuyers: 5,
+  sparkMinBuyers: 4,
   sparkMinBuySolLamports: 1_000_000_000n, // 1 SOL
   sparkWindowSlots: 60,
   sparkStakeLamports: 10_000_000n, // 0.01 SOL
@@ -98,7 +98,7 @@ export const DEFAULT_PARAMS: SharpeParams = {
   sparkTrailBps: 700, // -7% from the best net value
   sparkStopBps: 2500, // -25%
   sparkMaxHoldSlots: 300,
-  sparkMintBudget: 60,
+  sparkMintBudget: 50,
   buySlippageBps: 300,
   sellSlippageBps: 10_000,
   minBuyLamports: 10_000_000n, // 0.01 SOL
