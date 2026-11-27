@@ -1,21 +1,39 @@
-// Cleanest Sharpe bot for agent-fun/replay/v2 (pump.fun bonding curves).
+// Cleanest Sharpe bot for agent-fun/replay/v2 (pump.fun bonding curves), v3.
 //
-// Idea: the Sharpe ranking rewards steady small wins, not moonshots, so this bot
-// is a picky launch sniper with disciplined exits. It watches every new curve
-// from its CreateEvent, buys only launches with genuine early demand (several
-// distinct buyers, positive net flow, a creator who has not sold), stakes a
-// small fixed amount, and gets out fast: take profit, stop loss, a short
-// maximum hold, an exit when the creator sells, and an exit when the tape goes
-// stale. One buy per coin, no adds, no leverage, no shorts.
+// Lesson from the dev window (24 h, 1,222 mints): a fresh launch jumps ~25% in
+// the two slots between the decision batch and the fill, so chasing a burst
+// means buying the top. The coins that keep paying are the seasoned ones:
+// real SOL already large, price grinding up steadily with live buying behind
+// it. Their price moves slowly enough that the 2-slot latency costs almost
+// nothing, and a +20% take-profit lands often. Fresh launches are still
+// traded, but only at minimum size: just enough to clear the >= 20
+// distinct-mint / >= 0.01 SOL round-trip guardrail, plus a lottery ticket on
+// the rare coin that completes.
+//
+// So the bot runs two books on one 10 SOL account:
+//   (a) SEASONED book — the earner. Real SOL >= 20, run-up +10..+40% over the
+//       last 50 slots, >= 3 buys in the last 30 slots, creator has not sold.
+//       Stake 0.10 SOL, take-profit +20%, hard stop -20%, max hold 300 slots.
+//   (b) SPARK book — fresh launches with a crowd forming (5 distinct buyers
+//       and >= 1 SOL of buys within 60 slots of creation). Minimum size only
+//       (0.01 SOL). Take-profit +15%, trailing stop 7% armed once +5%, hard
+//       stop -25%, max hold 300 slots. Capped at 40 distinct mints: the spark
+//       is a small drag, so it stops once the guardrail is safe and the
+//       seasoned book runs alone for the rest of the window.
+//
+// Exits are judged on NET value, not on the marginal price: what selling the
+// tokens would actually pay through the bonding curve after the 95 + 30 bps
+// curve fees, minus one tx fee, against the full cost (spent SOL + tx fees
+// paid). A position that only looks profitable on the marginal price is not
+// sold as a winner. The bot exits at once when the creator sells while a
+// position is held, and it never re-enters a mint it already traded in the
+// same book. A buy that is rejected or whose transaction fails releases its
+// mint for a later retry instead of burning the slot. No fallback "trade
+// something anyway" rule: when neither book shows a signal the bot holds cash.
 //
 // The harness greets us once (hello), then sends one batch of orders per slot;
 // every decision below is a pure function of the batches seen so far: no clock,
 // no environment, no randomness, so the two grading executions agree exactly.
-//
-// Prices come from the curve's virtual reserves: price (SOL per token) is
-// virtual_quote_reserves / virtual_token_reserves, so a position's gross value
-// is tokens * virtual_quote / virtual_token. Exit maths nets off the curve fee
-// (about 1.25% a side) and one transaction fee before comparing with cost.
 
 import {
   LAMPORTS_PER_SOL,
@@ -26,345 +44,372 @@ import {
 } from './vendor/makefun-bot.ts';
 
 export interface SharpeParams {
-  /** Smallest / largest age (slots since create) at which a first buy may be decided. */
-  minAge: number;
-  maxAge: number;
-  /** Lamports aimed at per coin (each reply is still capped at 1% of real SOL). */
-  stakeLamports: bigint;
-  /** Smallest single buy worth paying the tx fee for (also the guardrail floor). */
-  minBuyLamports: bigint;
-  /** Real SOL reserve window at decision time. */
-  minRealSolLamports: bigint;
-  maxRealSolLamports: bigint;
-  /** Trades and distinct non-creator buyers seen before entry. */
-  minTrades: number;
-  minBuyers: number;
-  /** At most this many distinct non-creator buyers: a launch bundled by a crowd is a dump waiting. */
-  maxBuyers: number;
-  /** Creator's own buys in the create slot, at most (lamports). */
-  maxDevBuyLamports: bigint;
-  /** Skip the coin when the creator has sold before entry. */
-  skipDevSold: boolean;
-  /** Sells / (buys + sells) in lamports since creation, at most (bps). */
-  maxSellRatioBps: number;
-  /** Price now over the create price, window (bps). */
-  minRunupBps: number;
-  maxRunupBps: number;
-  /** Recent-flow window (slots): net flow inside it must be positive. */
-  flowWindowSlots: number;
-  /** Slippage allowed on buys (bps). Sells always exit wide open. */
+  /** Seasoned book: real SOL reserve at least this (lamports). */
+  seasonedMinRealSolLamports: bigint;
+  /** Seasoned book: run-up window over this many slots, and its bps band. */
+  seasonedLookbackSlots: number;
+  seasonedRunupMinBps: number;
+  seasonedRunupMaxBps: number;
+  /** Seasoned book: buys needed inside this window (slots). */
+  seasonedMinBuys: number;
+  seasonedBuyWindowSlots: number;
+  /** Seasoned book: lamports per buy, take-profit and stop (bps of cost). */
+  seasonedStakeLamports: bigint;
+  seasonedTakeProfitBps: number;
+  seasonedStopBps: number;
+  seasonedMaxHoldSlots: number;
+  /** Spark book: distinct buyers and buy volume inside this window (slots). */
+  sparkMinBuyers: number;
+  sparkMinBuySolLamports: bigint;
+  sparkWindowSlots: number;
+  /** Spark book: lamports per buy, take-profit, trailing arm/drop, stop. */
+  sparkStakeLamports: bigint;
+  sparkTakeProfitBps: number;
+  sparkTrailArmBps: number;
+  sparkTrailBps: number;
+  sparkStopBps: number;
+  sparkMaxHoldSlots: number;
+  /** Distinct mints the spark book may trade before it stops. */
+  sparkMintBudget: number;
+  /** Slippage allowed on buys (bps); sells always exit wide open. */
   buySlippageBps: number;
-  /** Sell everything once the position is worth this much over cost (bps, net of fees). */
-  takeProfitBps: number;
-  /** Sell everything once the position is worth this much under cost (bps, net of fees). */
-  stopLossBps: number;
-  /** Once up this far, exit on a fall of trailDropBps from the best value (bps). */
-  trailArmBps: number;
-  trailDropBps: number;
-  /** Exit after holding this many slots, whatever the price. */
-  maxHoldSlots: number;
-  /** Exit when the creator sells while we hold. */
-  exitOnDevSell: boolean;
-  /** Exit when no trade has hit the coin for this many slots. */
-  staleSlots: number;
+  sellSlippageBps: number;
+  /** Smallest single buy (also the guardrail floor). */
+  minBuyLamports: bigint;
 }
 
 export const DEFAULT_PARAMS: SharpeParams = {
-  minAge: 2,
-  maxAge: 150,
-  stakeLamports: 30_000_000n, // 0.03 SOL
-  minBuyLamports: 10_000_000n, // 0.01 SOL
-  minRealSolLamports: 300_000_000n, // 0.3 SOL
-  maxRealSolLamports: 80_000_000_000n, // 80 SOL
-  minTrades: 4,
-  minBuyers: 3,
-  maxBuyers: 30,
-  maxDevBuyLamports: 2_000_000_000n, // 2 SOL
-  skipDevSold: true,
-  maxSellRatioBps: 3500, // sells at most 35% of volume
-  minRunupBps: -1000, // -10%
-  maxRunupBps: 8000, // +80%
-  flowWindowSlots: 30,
+  seasonedMinRealSolLamports: 20_000_000_000n, // 20 SOL
+  seasonedLookbackSlots: 50,
+  seasonedRunupMinBps: 1000, // +10%
+  seasonedRunupMaxBps: 4000, // +40%
+  seasonedMinBuys: 3,
+  seasonedBuyWindowSlots: 30,
+  seasonedStakeLamports: 200_000_000n, // 0.20 SOL
+  seasonedTakeProfitBps: 2000, // +20%
+  seasonedStopBps: 2500, // -25%
+  seasonedMaxHoldSlots: 300,
+  sparkMinBuyers: 5,
+  sparkMinBuySolLamports: 1_000_000_000n, // 1 SOL
+  sparkWindowSlots: 60,
+  sparkStakeLamports: 10_000_000n, // 0.01 SOL
+  sparkTakeProfitBps: 1500, // +15%
+  sparkTrailArmBps: 500, // +5%
+  sparkTrailBps: 700, // -7% from the best net value
+  sparkStopBps: 2500, // -25%
+  sparkMaxHoldSlots: 300,
+  sparkMintBudget: 60,
   buySlippageBps: 300,
-  takeProfitBps: 1500, // +15%
-  stopLossBps: -800, // -8%
-  trailArmBps: 1000, // +10%
-  trailDropBps: 500, // -5% from the peak
-  maxHoldSlots: 300,
-  exitOnDevSell: true,
-  staleSlots: 150,
+  sellSlippageBps: 10_000,
+  minBuyLamports: 10_000_000n, // 0.01 SOL
 };
+
+/** Curve fees the replay charges on every trade: protocol 95 bps + creator 30 bps. */
+const CURVE_FEE_BPS = 125n;
+const BPS = 10_000n;
+
+const ceilDiv = (a: bigint, b: bigint): bigint => (a + b - 1n) / b;
+
+/** What selling `tokens` against (vq, vt) pays after the curve fees. */
+function netSellValue(tokens: bigint, vq: bigint, vt: bigint): bigint {
+  if (tokens <= 0n || vt <= 0n) return 0n;
+  const gross = (tokens * vq) / (vt + tokens);
+  return gross - ceilDiv(gross * CURVE_FEE_BPS, BPS);
+}
 
 interface TapeTrade {
   slot: number;
   isBuy: boolean;
   lamports: bigint;
+  user: Pubkey;
+  vq: bigint;
+  vt: bigint;
 }
 
-/** Everything remembered about one curve, from its own batches only. */
-interface CoinTrack {
+interface Coin {
   mint: Pubkey;
-  creator: Pubkey;
   createdSlot: number;
-  /** Price (virtual quote per virtual token, scaled by 1e9) at creation. */
-  createPriceScaled: bigint;
-  trades: number;
-  buyers: Set<Pubkey>;
-  devBuyLamports: bigint;
-  devSold: boolean;
-  buyLamports: bigint;
-  sellLamports: bigint;
-  tape: TapeTrade[];
+  creator: Pubkey;
+  creatorSold: boolean;
+  trades: TapeTrade[];
+  /** Distinct non-creator buyers inside the spark window, and their buy volume. */
+  sparkBuyers: Set<Pubkey>;
+  sparkBuyLamports: bigint;
+  /** Creation order, for deterministic candidate priority. */
+  seq: number;
   lastTradeSlot: number;
-  decided: boolean; // a buy was sent (or the coin was skipped for good)
-  entrySlot: number | null; // slot the buy fill resolved at
-  peakNetBps: number; // best net return seen while held, for the trailing stop
 }
 
-const SCALE = 1_000_000_000n;
-const CURVE_FEE_BPS = 125n; // protocol 95 + creator 30, per side
+type Book = 'seasoned' | 'spark';
 
-function priceScaled(curve: {
-  virtual_token_reserves: bigint;
-  virtual_quote_reserves: bigint;
-}): bigint {
-  if (curve.virtual_token_reserves <= 0n) return 0n;
-  return (curve.virtual_quote_reserves * SCALE) / curve.virtual_token_reserves;
-}
-
-/** Net value of holding `tokens` at `priceScaled`, after the sell-side curve fee and one tx fee. */
-function netValueLamports(tokens: bigint, price: bigint, txFee: bigint): bigint {
-  if (price <= 0n) return 0n;
-  const gross = (tokens * price) / SCALE;
-  const afterFee = (gross * (10_000n - CURVE_FEE_BPS)) / 10_000n;
-  const net = afterFee - txFee;
-  return net > 0n ? net : 0n;
+interface OpenPosition {
+  mint: Pubkey;
+  book: Book;
+  filled: boolean;
+  costLamports: bigint;
+  bestNetLamports: bigint;
+  openedSlot: number;
+  creatorSoldAtOpen: boolean;
 }
 
 export function createSharpeBot(params: SharpeParams = DEFAULT_PARAMS) {
-  const tracks = new Map<Pubkey, CoinTrack>();
-  /** client_id -> mint for buys we sent and wait on. */
-  const inflightBuys = new Map<string, Pubkey>();
-  let orderCounter = 0;
+  const P = params;
+  const coins = new Map<Pubkey, Coin>();
+  const open = new Map<Pubkey, OpenPosition>();
+  /** Mints with a sell order in flight (don't double-sell the same tokens). */
+  const selling = new Set<Pubkey>();
+  /** Mints with a buy order in flight, per book. */
+  const buying = new Map<Pubkey, Book>();
+  const tradedSeasoned = new Set<Pubkey>();
+  const tradedSpark = new Set<Pubkey>();
+  const distinctTraded = new Set<Pubkey>();
+  /** Mints with a trade in the last 30 slots (superset of seasoned candidates). */
+  const active30 = new Set<Pubkey>();
+  /** Mints that have met the spark buyer/volume criteria. */
+  const sparkReady = new Set<Pubkey>();
+  let coinSeq = 0;
 
-  function noteFill(batch: Batch): void {
-    for (const fill of batch.fills) {
-      const mint = inflightBuys.get(fill.client_id);
-      if (mint === undefined) continue;
-      inflightBuys.delete(fill.client_id);
-      if (fill.status !== 'filled') continue;
-      const track = tracks.get(mint);
-      if (track !== undefined) {
-        track.entrySlot = fill.slot;
-        track.peakNetBps = 0;
+  function noteTrade(c: Coin, slot: number, isBuy: boolean, sol: bigint, user: Pubkey, vq: bigint, vt: bigint): void {
+    c.trades.push({ slot, isBuy, lamports: sol, user, vq, vt });
+    c.lastTradeSlot = slot;
+    active30.add(c.mint);
+    const horizon = slot - Math.max(P.seasonedLookbackSlots, P.sparkWindowSlots) - 10;
+    while (c.trades.length > 0 && c.trades[0]!.slot < horizon) c.trades.shift();
+    if (isBuy) {
+      if (user === c.creator) return;
+      if (slot - c.createdSlot <= P.sparkWindowSlots) {
+        c.sparkBuyers.add(user);
+        c.sparkBuyLamports += sol;
+        if (c.sparkBuyers.size >= P.sparkMinBuyers && c.sparkBuyLamports >= P.sparkMinBuySolLamports) {
+          sparkReady.add(c.mint);
+        }
       }
+    } else if (user === c.creator) {
+      c.creatorSold = true;
     }
   }
 
-  function observe(batch: Batch): void {
-    for (const e of batch.events) {
-      if (e.event === 'CreateEvent') {
-        if (tracks.has(e.mint)) continue;
-        const curve = {
-          virtual_token_reserves: BigInt(e.virtual_token_reserves),
-          virtual_quote_reserves: BigInt(e.virtual_quote_reserves),
-        };
-        tracks.set(e.mint, {
-          mint: e.mint,
-          creator: e.creator,
-          createdSlot: e.slot,
-          createPriceScaled: priceScaled(curve),
-          trades: 0,
-          buyers: new Set(),
-          devBuyLamports: 0n,
-          devSold: false,
-          buyLamports: 0n,
-          sellLamports: 0n,
-          tape: [],
-          lastTradeSlot: e.slot,
-          decided: false,
-          entrySlot: null,
-          peakNetBps: 0,
-        });
-        continue;
-      }
-      if (e.event !== 'TradeEvent') continue;
-      let track = tracks.get(e.mint);
-      if (track === undefined) {
-        // First seen through a trade: no creation data, so it can never pass
-        // the launch filters; remember it only so exits still work.
-        track = {
-          mint: e.mint,
-          creator: e.creator,
-          createdSlot: -1,
-          createPriceScaled: 0n,
-          trades: 0,
-          buyers: new Set(),
-          devBuyLamports: 0n,
-          devSold: false,
-          buyLamports: 0n,
-          sellLamports: 0n,
-          tape: [],
-          lastTradeSlot: e.slot,
-          decided: true,
-          entrySlot: null,
-          peakNetBps: 0,
-        };
-        tracks.set(e.mint, track);
-      }
-      const amount = BigInt(e.sol_amount);
-      track.trades += 1;
-      track.lastTradeSlot = e.slot;
-      track.tape.push({ slot: e.slot, isBuy: e.is_buy, lamports: amount });
-      if (track.tape.length > 128) track.tape.splice(0, track.tape.length - 128);
-      if (e.is_buy) {
-        track.buyLamports += amount;
-        if (e.user !== track.creator) track.buyers.add(e.user);
-        else if (e.slot === track.createdSlot) track.devBuyLamports += amount;
-      } else {
-        track.sellLamports += amount;
-        if (e.user === track.creator) track.devSold = true;
+  /** Run-up in bps of the marginal price now vs `lookback` slots ago; null if unknown. */
+  function runupBps(c: Coin, slot: number): bigint | null {
+    const target = slot - P.seasonedLookbackSlots;
+    let past: TapeTrade | null = null;
+    for (let i = c.trades.length - 1; i >= 0; i--) {
+      if (c.trades[i]!.slot <= target) {
+        past = c.trades[i]!;
+        break;
       }
     }
+    const now = c.trades[c.trades.length - 1];
+    if (past === null || now === undefined || past.vt === 0n || now.vt === 0n) return null;
+    const num = now.vq * past.vt;
+    const den = past.vq * now.vt;
+    if (den === 0n) return null;
+    return ((num - den) * BPS) / den;
   }
 
-  /** Net return of a held position in bps, after sell fees, against its cost. */
-  function netReturnBps(
-    state: BotState,
-    mint: Pubkey,
-    tokens: bigint,
-    cost: bigint,
-  ): number | null {
-    const curve = state.curves.get(mint);
-    if (curve === undefined || cost <= 0n) return null;
-    const price = priceScaled(curve);
-    if (price <= 0n) return null;
-    const net = netValueLamports(tokens, price, state.txFeeLamports());
-    return Number(((net - cost) * 10_000n) / cost);
+  function buysInWindow(c: Coin, slot: number): number {
+    const from = slot - P.seasonedBuyWindowSlots;
+    let n = 0;
+    for (let i = c.trades.length - 1; i >= 0; i--) {
+      if (c.trades[i]!.slot < from) break;
+      if (c.trades[i]!.isBuy) n++;
+    }
+    return n;
   }
 
-  function planExits(state: BotState, batch: Batch): OrderInput[] {
-    const orders: OrderInput[] = [];
-    const txFee = state.txFeeLamports();
-    for (const [mint, holding] of state.positions) {
-      const track = tracks.get(mint);
-      const ret = netReturnBps(state, mint, holding.token_amount, holding.cost_lamports);
-      if (ret === null) continue;
-      if (track !== undefined && ret > track.peakNetBps) track.peakNetBps = ret;
-      let sell = false;
-      if (ret >= params.takeProfitBps) sell = true;
-      else if (ret <= params.stopLossBps) sell = true;
-      else if (
-        track !== undefined &&
-        track.peakNetBps >= params.trailArmBps &&
-        ret <= track.peakNetBps - params.trailDropBps
-      ) {
-        sell = true;
-      }
-      if (!sell && track !== undefined) {
-        if (track.entrySlot !== null && batch.slot - track.entrySlot >= params.maxHoldSlots) sell = true;
-        else if (params.exitOnDevSell && track.devSold) sell = true;
-        else if (batch.slot - track.lastTradeSlot >= params.staleSlots) sell = true;
-      }
-      if (sell) {
-        orders.push({
-          side: 'sell',
-          mint,
-          token_amount: holding.token_amount,
-          max_slippage_bps: 10_000,
-        });
-      }
-    }
-    return orders;
+  function seasonedSignal(c: Coin, slot: number, realSol: bigint): boolean {
+    if (slot - c.createdSlot < P.seasonedLookbackSlots) return false;
+    if (realSol < P.seasonedMinRealSolLamports) return false;
+    if (c.creatorSold) return false;
+    const up = runupBps(c, slot);
+    if (up === null) return false;
+    if (up < BigInt(P.seasonedRunupMinBps) || up > BigInt(P.seasonedRunupMaxBps)) return false;
+    return buysInWindow(c, slot) >= P.seasonedMinBuys;
   }
 
-  function recentNetFlow(track: CoinTrack, slot: number): bigint {
-    let net = 0n;
-    const from = slot - params.flowWindowSlots;
-    for (const t of track.tape) {
-      if (t.slot < from) continue;
-      net += t.isBuy ? t.lamports : -t.lamports;
-    }
-    return net;
-  }
-
-  function planEntries(state: BotState, batch: Batch, budget: number): OrderInput[] {
-    const orders: OrderInput[] = [];
-    const txFee = state.txFeeLamports();
-    let free = state.freeCashLamports();
-    let slots = state.hello.caps.max_open_positions - state.committedPositionCount();
-    if (slots <= 0 || budget <= 0) return orders;
-
-    const scored: { mint: Pubkey; score: bigint; createdSlot: number; amount: bigint }[] = [];
-    for (const track of tracks.values()) {
-      if (track.decided || track.createdSlot < 0) continue;
-      const age = batch.slot - track.createdSlot;
-      if (age < params.minAge || age > params.maxAge) continue;
-      const curve = state.curves.get(track.mint);
-      if (curve === undefined || curve.complete) {
-        track.decided = true;
-        continue;
-      }
-      const cap = state.maxBuyLamports(track.mint);
-      if (cap < params.minBuyLamports) continue;
-      if (track.trades < params.minTrades) continue;
-      if (track.buyers.size < params.minBuyers || track.buyers.size > params.maxBuyers) continue;
-      if (params.skipDevSold && track.devSold) continue;
-      if (track.devBuyLamports > params.maxDevBuyLamports) continue;
-      if (curve.real_quote_reserves < params.minRealSolLamports) continue;
-      if (curve.real_quote_reserves > params.maxRealSolLamports) continue;
-      const total = track.buyLamports + track.sellLamports;
-      if (total > 0n && (track.sellLamports * 10_000n) / total > BigInt(params.maxSellRatioBps)) continue;
-      const price = priceScaled(curve);
-      if (price <= 0n || track.createPriceScaled <= 0n) continue;
-      const runupBps = Number(((price - track.createPriceScaled) * 10_000n) / track.createPriceScaled);
-      if (runupBps < params.minRunupBps || runupBps > params.maxRunupBps) continue;
-      if (recentNetFlow(track, batch.slot) <= 0n) continue;
-      // Score: recent net flow first, then more distinct buyers, then earlier launch.
-      const score = recentNetFlow(track, batch.slot) * 1_000n + BigInt(track.buyers.size);
-      const amount = cap < params.stakeLamports ? cap : params.stakeLamports;
-      scored.push({ mint: track.mint, score, createdSlot: track.createdSlot, amount });
-    }
-    scored.sort((a, b) => {
-      if (a.score !== b.score) return a.score > b.score ? -1 : 1;
-      if (a.createdSlot !== b.createdSlot) return a.createdSlot - b.createdSlot;
-      return a.mint < b.mint ? -1 : a.mint > b.mint ? 1 : 0;
-    });
-
-    for (const cand of scored) {
-      if (orders.length >= budget || slots <= 0) break;
-      if (free < cand.amount + txFee) continue;
-      const track = tracks.get(cand.mint);
-      if (track === undefined) continue;
-      track.decided = true;
-      const clientId = `b${++orderCounter}`;
-      inflightBuys.set(clientId, cand.mint);
-      orders.push({
-        side: 'buy',
-        mint: cand.mint,
-        quote_lamports: cand.amount,
-        max_slippage_bps: params.buySlippageBps,
-        client_id: clientId,
-      });
-      free -= cand.amount + txFee;
-      slots -= 1;
-    }
-    // Coins that aged out without ever qualifying are forgotten.
-    for (const track of tracks.values()) {
-      if (!track.decided && track.createdSlot >= 0 && batch.slot - track.createdSlot > params.maxAge) {
-        track.decided = true;
-      }
-    }
-    return orders;
+  function sparkSignal(c: Coin, slot: number): boolean {
+    if (slot - c.createdSlot > P.sparkWindowSlots) return false;
+    if (c.creatorSold) return false;
+    return c.sparkBuyers.size >= P.sparkMinBuyers && c.sparkBuyLamports >= P.sparkMinBuySolLamports;
   }
 
   function onBatch(state: BotState, batch: Batch): OrderInput[] {
-    noteFill(batch);
-    observe(batch);
-    const exits = planExits(state, batch);
-    const budget = state.hello.caps.max_orders_per_batch - exits.length;
-    const entries = planEntries(state, batch, budget);
-    return [...exits, ...entries];
+    const orders: OrderInput[] = [];
+    const slot = batch.slot;
+    const txFee = state.txFeeLamports();
+    const cap = state.hello.caps.max_orders_per_batch;
+
+    for (const e of batch.events) {
+      if (e.event === 'CreateEvent') {
+        coins.set(e.mint, {
+          mint: e.mint,
+          createdSlot: e.slot,
+          creator: e.creator,
+          creatorSold: false,
+          trades: [],
+          sparkBuyers: new Set(),
+          sparkBuyLamports: 0n,
+          seq: coinSeq++,
+          lastTradeSlot: -1,
+        });
+      } else if (e.event === 'TradeEvent') {
+        const c = coins.get(e.mint);
+        if (c === undefined) continue;
+        noteTrade(c, e.slot, e.is_buy, BigInt(e.sol_amount), e.user, BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves));
+      } else {
+        // CompleteEvent: the curve is done; drop the coin so nothing re-enters it.
+        coins.delete(e.mint);
+      }
+    }
+
+    // Fold fills back into our open positions.
+    for (const f of batch.fills) {
+      if (f.client_id.startsWith('_')) {
+        open.delete(f.mint);
+        selling.delete(f.mint);
+        buying.delete(f.mint);
+        continue;
+      }
+      const pos = open.get(f.mint);
+      if (pos === undefined) continue;
+      if (f.side === 'sell') {
+        selling.delete(f.mint);
+        if (f.status === 'filled') open.delete(f.mint);
+      } else {
+        buying.delete(f.mint);
+        if (f.status === 'filled') {
+          pos.filled = true;
+          pos.costLamports += BigInt(f.quote_lamports) + BigInt(f.tx_fee_lamports);
+        } else if (f.status === 'rejected' || f.status === 'failed') {
+          // The buy never landed: release the mint for a later retry in this book.
+          open.delete(f.mint);
+          if (pos.book === 'seasoned') tradedSeasoned.delete(f.mint);
+          else tradedSpark.delete(f.mint);
+          if (!tradedSeasoned.has(f.mint) && !tradedSpark.has(f.mint)) distinctTraded.delete(f.mint);
+        }
+      }
+    }
+    // Positions the harness closed or that vanished from the account are gone.
+    for (const mint of [...open.keys()]) {
+      if (!state.positions.has(mint) && !buying.has(mint) && !selling.has(mint)) open.delete(mint);
+    }
+
+    // ---- Exits first: every filled position, either book. ----
+    for (const [mint, pos] of [...open.entries()]) {
+      if (orders.length >= cap) break;
+      if (!pos.filled) continue;
+      if (selling.has(mint)) continue;
+      const held = state.positions.get(mint);
+      if (held === undefined) continue;
+      const curve = state.curves.get(mint);
+      if (curve === undefined || curve.virtual_token_reserves <= 0n) continue;
+      const value = netSellValue(held.token_amount, curve.virtual_quote_reserves, curve.virtual_token_reserves) - txFee;
+      const cost = pos.costLamports;
+      if (cost <= 0n) continue;
+      if (value > pos.bestNetLamports) pos.bestNetLamports = value;
+      const tp = pos.book === 'seasoned' ? BigInt(P.seasonedTakeProfitBps) : BigInt(P.sparkTakeProfitBps);
+      const sl = pos.book === 'seasoned' ? BigInt(P.seasonedStopBps) : BigInt(P.sparkStopBps);
+      const maxHold = pos.book === 'seasoned' ? P.seasonedMaxHoldSlots : P.sparkMaxHoldSlots;
+      let exit = false;
+      if (value * BPS >= cost * (BPS + tp)) exit = true;
+      else if (value * BPS <= cost * (BPS - sl)) exit = true;
+      else if (slot - pos.openedSlot >= maxHold) exit = true;
+      else if (pos.book === 'spark') {
+        // Trailing stop, armed once the position is +5%: a 7% fall from the
+        // best net value seen since the fill closes the trade.
+        if (
+          pos.bestNetLamports * BPS >= cost * (BPS + BigInt(P.sparkTrailArmBps)) &&
+          value * BPS <= pos.bestNetLamports * (BPS - BigInt(P.sparkTrailBps))
+        ) {
+          exit = true;
+        }
+      }
+      const coin = coins.get(mint);
+      if (coin !== undefined && coin.creatorSold && !pos.creatorSoldAtOpen) exit = true;
+      if (!exit) continue;
+      orders.push({ side: 'sell', mint, token_amount: held.token_amount, max_slippage_bps: P.sellSlippageBps });
+      selling.add(mint);
+    }
+
+    // Prune the active set: a coin with no trade in the last 30 slots can never
+    // pass the seasoned >=3-buys-in-30-slots check, so it cannot signal.
+    for (const mint of active30) {
+      const c = coins.get(mint);
+      if (c === undefined || c.lastTradeSlot < slot - P.seasonedBuyWindowSlots) active30.delete(mint);
+    }
+
+    // ---- Entries: seasoned book gets the spare slots first. ----
+    let free = state.freeCashLamports();
+    const spare = state.hello.caps.max_open_positions - state.committedPositionCount();
+    if (spare > 0) {
+      const sparkOpen = distinctTraded.size < P.sparkMintBudget;
+      let placed = 0;
+      const tryBuy = (mint: Pubkey, book: Book, stakeLamports: bigint): boolean => {
+        if (placed >= spare || orders.length >= cap) return false;
+        if (open.has(mint) || buying.has(mint)) return false;
+        const room = state.maxBuyLamports(mint);
+        if (room <= 0n) return false;
+        let spend = stakeLamports;
+        if (spend > room) spend = room;
+        if (spend < P.minBuyLamports) return false;
+        if (spend + txFee > free) return false;
+        orders.push({ side: 'buy', mint, quote_lamports: spend, max_slippage_bps: P.buySlippageBps });
+        free -= spend + txFee;
+        const coin = coins.get(mint)!;
+        open.set(mint, {
+          mint,
+          book,
+          filled: false,
+          costLamports: 0n,
+          bestNetLamports: 0n,
+          openedSlot: slot,
+          creatorSoldAtOpen: coin.creatorSold,
+        });
+        buying.set(mint, book);
+        if (book === 'seasoned') tradedSeasoned.add(mint);
+        else tradedSpark.add(mint);
+        distinctTraded.add(mint);
+        placed++;
+        return true;
+      };
+
+      // Candidate scan over the active set only, in original creation order,
+      // so buy priority is unchanged from run to run.
+      const seasonedCandidates = [...active30]
+        .map((m) => coins.get(m))
+        .filter((c): c is Coin => c !== undefined)
+        .sort((a, b) => a.seq - b.seq);
+      for (const c of seasonedCandidates) {
+        if (placed >= spare || orders.length >= cap) break;
+        if (tradedSeasoned.has(c.mint)) continue;
+        const curve = state.curves.get(c.mint);
+        if (curve === undefined || curve.complete) continue;
+        if (seasonedSignal(c, slot, curve.real_quote_reserves)) {
+          tryBuy(c.mint, 'seasoned', P.seasonedStakeLamports);
+        }
+      }
+      if (sparkOpen) {
+        const sparkCandidates = [...sparkReady]
+          .map((m) => {
+            const c = coins.get(m);
+            if (c === undefined) sparkReady.delete(m);
+            return c;
+          })
+          .filter((c): c is Coin => c !== undefined)
+          .sort((a, b) => a.seq - b.seq);
+        for (const c of sparkCandidates) {
+          if (placed >= spare || orders.length >= cap) break;
+          if (distinctTraded.size >= P.sparkMintBudget) break;
+          if (tradedSpark.has(c.mint) || tradedSeasoned.has(c.mint)) continue;
+          const curve = state.curves.get(c.mint);
+          if (curve === undefined || curve.complete) continue;
+          if (sparkSignal(c, slot)) {
+            tryBuy(c.mint, 'spark', P.sparkStakeLamports);
+          }
+        }
+      }
+    }
+    return orders;
   }
 
   return { onBatch };
